@@ -56,4 +56,4 @@ if ! grep -qE '^DASHSCOPE_API_KEY=.+' .env; then
     exit 1
 fi
 
-exec python -m translator.main
+exec python -m translator.main "$@"

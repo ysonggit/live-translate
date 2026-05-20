@@ -8,8 +8,11 @@ import asyncio
 import signal
 import sys
 import time
+from pathlib import Path
 from statistics import median
+from typing import Optional
 
+from .advisor import Advisor
 from .audio import open_stream
 from .qwen_stream import QwenStream
 from .ui import Overlay
@@ -23,9 +26,9 @@ def _percentile(xs: list[float], p: float) -> float:
     return xs[k]
 
 
-async def _async_main() -> None:
+async def _async_main(context: Optional[str] = None) -> None:
     loop = asyncio.get_running_loop()
-    overlay = Overlay()
+    overlay = Overlay(context=context)
 
     # Graceful shutdown on Ctrl-C / SIGTERM.
     stop_evt = asyncio.Event()
@@ -40,6 +43,11 @@ async def _async_main() -> None:
     stream = QwenStream()
     stream.start()
 
+    advisor: Optional[Advisor] = None
+    if context:
+        advisor = Advisor(context)
+        await advisor.start()
+
     sid_start: dict[int, float] = {}
     first_zh_latency: list[float] = []
 
@@ -48,7 +56,10 @@ async def _async_main() -> None:
 
     async def pump_audio():
         while not stop_evt.is_set():
-            pcm = await audio_q.get()
+            try:
+                pcm = await asyncio.wait_for(audio_q.get(), timeout=0.5)
+            except asyncio.TimeoutError:
+                continue
             stream.send(pcm)
 
     async def pump_events():
@@ -59,6 +70,11 @@ async def _async_main() -> None:
                 first_zh_latency.append(seg.t_recv - sid_start[seg.sentence_id])
                 sid_start.pop(seg.sentence_id, None)
             overlay.update(seg.sentence_id, seg.de, seg.zh, seg.is_end)
+            # When a German sentence is complete, ask the advisor.
+            if seg.is_end and seg.de and advisor is not None:
+                advice = await advisor.advise(seg.de)
+                if advice:
+                    await overlay.advise(seg.sentence_id, advice)
 
     audio_task = asyncio.create_task(pump_audio())
     event_task = asyncio.create_task(pump_events())
@@ -67,15 +83,19 @@ async def _async_main() -> None:
     await stop_evt.wait()
     print("\n[main] shutting down...")
 
-    # Cancel all tasks first, then clean up resources.
+    # Stop producers FIRST so queues unblock and tasks can drain naturally.
+    pcm_stream.stop()
+    pcm_stream.close()
+    stream.stop()
+    overlay.stop()
+    if advisor:
+        await advisor.stop()
+
+    # Now cancel any tasks still hanging.
     for t in (audio_task, event_task, serve_task):
         t.cancel()
     await asyncio.gather(audio_task, event_task, serve_task,
                          return_exceptions=True)
-
-    pcm_stream.stop()
-    pcm_stream.close()
-    stream.stop()
 
     if first_zh_latency:
         p50 = median(first_zh_latency) * 1000
@@ -87,8 +107,16 @@ async def _async_main() -> None:
 
 
 def main() -> None:
+    import argparse
+    ap = argparse.ArgumentParser(description="Mic-mode live translator")
+    ap.add_argument("--context", help="Case background text for AI advisor")
+    ap.add_argument("--context-file", help="Path to a file containing case background")
+    args = ap.parse_args()
+    ctx = args.context
+    if not ctx and args.context_file:
+        ctx = Path(args.context_file).read_text().strip()
     try:
-        asyncio.run(_async_main())
+        asyncio.run(_async_main(context=ctx))
     except KeyboardInterrupt:
         pass
 

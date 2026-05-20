@@ -119,8 +119,13 @@ class QwenStream:
         self._translator.start()
 
     def send(self, pcm: bytes) -> None:
-        assert self._translator is not None, "call start() first"
-        self._translator.send_audio_frame(pcm)
+        if self._translator is None:
+            return
+        try:
+            self._translator.send_audio_frame(pcm)
+        except Exception:
+            # Connection may already be closing during shutdown.
+            pass
 
     def stop(self) -> None:
         if self._translator is not None:
